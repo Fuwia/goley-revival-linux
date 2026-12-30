@@ -63,7 +63,12 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_file();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                let normalized = crate::prefix::normalize_prefix_path(&cfg.prefix_path);
+                if normalized != cfg.prefix_path {
+                    cfg.prefix_path = normalized;
+                    let _ = cfg.save();
+                }
                 return cfg;
             }
         }
@@ -73,10 +78,8 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(Self::config_file(), json).map_err(|e| e.to_string())
+        crate::prefix::atomic_write_file(&Self::config_file(), json.as_bytes())
     }
 }
 

@@ -185,41 +185,49 @@ pub fn resolve_wine_user_dir(prefix: &Path) -> PathBuf {
     resolve_wine_user_dir_for(prefix, &sys_user)
 }
 
+fn wine_user_install_score(user_dir: &Path) -> u8 {
+    let rev = user_dir.join("AppData/Local/Programs/Revival");
+    let has_launcher = rev.join("revival_launcher.exe").is_file();
+    let has_game = rev.join("Game/BinaryTr/BinaryTrU.exe").is_file();
+    match (has_launcher, has_game) {
+        (true, true) => 3,
+        (true, false) => 2,
+        (false, true) => 1,
+        (false, false) => 0,
+    }
+}
+
 pub(crate) fn resolve_wine_user_dir_for(prefix: &Path, sys_user: &str) -> PathBuf {
     let users = prefix.join("drive_c/users");
     let steamuser = users.join("steamuser");
     let local_user = users.join(sys_user);
 
-    // 1. users/steamuser has Revival installed
-    if steamuser
-        .join("AppData/Local/Programs/Revival/revival_launcher.exe")
-        .is_file()
-    {
-        return steamuser;
+    // Order determines tie-breaking: steamuser first, then current sys_user, then other dirs.
+    let mut candidates: Vec<PathBuf> = vec![steamuser.clone()];
+    if local_user != steamuser {
+        candidates.push(local_user);
     }
-
-    // 2. users/<sys_user> has Revival installed (legacy installs)
-    if local_user
-        .join("AppData/Local/Programs/Revival/revival_launcher.exe")
-        .is_file()
-    {
-        return local_user;
-    }
-
-    // 3. Any other directory under users/ has Revival installed
     if let Ok(entries) = fs::read_dir(&users) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.join("AppData/Local/Programs/Revival/revival_launcher.exe")
-                .is_file()
-            {
-                return p;
-            }
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !candidates.iter().any(|c| c == p))
+            .collect();
+        extras.sort();
+        candidates.extend(extras);
+    }
+
+    let mut best_dir = steamuser;
+    let mut best_score = 0u8;
+    for dir in candidates {
+        let score = wine_user_install_score(&dir);
+        if score > best_score {
+            best_score = score;
+            best_dir = dir;
         }
     }
 
-    // 4. Default if no installation found: always users/steamuser (even if it does not exist)
-    steamuser
+    best_dir
 }
 
 pub fn revival_root_dir(prefix: &Path) -> PathBuf {
@@ -238,11 +246,40 @@ pub fn revival_launcher_log_path(prefix: &Path) -> PathBuf {
     resolve_wine_user_dir(prefix).join("AppData/Roaming/Revival/logs/launcher.log")
 }
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// If a user picks a subfolder inside a Wine prefix (e.g. `.../drive_c/.../Revival/Game`
+/// when pointing the launcher at an existing Windows setup), normalize back to the Wine prefix root.
+pub fn normalize_prefix_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("drive_c"))
+            .unwrap_or(false)
+        {
+            if let Some(prefix_root) = ancestor.parent() {
+                if !prefix_root.as_os_str().is_empty() {
+                    return prefix_root.to_path_buf();
+                }
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn unique_atomic_tmp_path(target: &Path) -> PathBuf {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = target.as_os_str().to_owned();
+    tmp_name.push(format!(".goley_tmp_{}_{}", std::process::id(), seq));
+    PathBuf::from(tmp_name)
+}
+
 pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Klasör oluşturulamadı ({:?}): {}", parent, e))?;
     }
-    let tmp = target.with_extension(format!("goley_tmp_{}", std::process::id()));
+    let tmp = unique_atomic_tmp_path(target);
     {
         let mut f = fs::File::create(&tmp)
             .map_err(|e| format!("Geçici dosya yazılamadı ({:?}): {}", tmp, e))?;
@@ -286,7 +323,8 @@ pub fn install_ncrypt_shims(prefix: &Path) -> Result<(), String> {
     }
 
     // Ensure DllOverrides in user.reg if Wine isn't actively locking it
-    if find_running_pids().1.is_none() {
+    let (game_pid, launcher_pid) = find_running_pids();
+    if game_pid.is_none() && launcher_pid.is_none() {
         let _ = ensure_dll_override_in_user_reg(prefix);
     }
 
@@ -594,5 +632,54 @@ mod tests {
 
         let resolved = resolve_wine_user_dir(t.path());
         assert_eq!(resolved, users.join("steamuser"));
+    }
+
+    #[test]
+    fn test_normalize_prefix_path_extracts_root_from_subfolders() {
+        let root = PathBuf::from("/home/player/.wine");
+        assert_eq!(normalize_prefix_path(&root), root);
+
+        let game_dir = PathBuf::from(
+            "/home/player/.wine/drive_c/users/player/AppData/Local/Programs/Revival/Game",
+        );
+        assert_eq!(normalize_prefix_path(&game_dir), root);
+
+        let drive_c = PathBuf::from("/home/player/Faugus/revival/drive_c");
+        assert_eq!(
+            normalize_prefix_path(&drive_c),
+            PathBuf::from("/home/player/Faugus/revival")
+        );
+    }
+
+    #[test]
+    fn test_unique_atomic_tmp_path_avoids_same_stem_and_thread_collisions() {
+        let a = Path::new("/tmp/test/Stadium.VLH");
+        let b = Path::new("/tmp/test/Stadium.VLD");
+        let tmp_a1 = unique_atomic_tmp_path(a);
+        let tmp_a2 = unique_atomic_tmp_path(a);
+        let tmp_b = unique_atomic_tmp_path(b);
+
+        assert_ne!(tmp_a1, tmp_a2);
+        assert_ne!(tmp_a1, tmp_b);
+        assert!(tmp_a1.to_string_lossy().contains("Stadium.VLH.goley_tmp_"));
+        assert!(tmp_b.to_string_lossy().contains("Stadium.VLD.goley_tmp_"));
+    }
+
+    #[test]
+    fn test_complete_user_install_beats_partial_steamuser() {
+        let t = TempDirGuard::new("complete_beats_partial");
+        let users = t.path().join("drive_c/users");
+        let steam_rev = users.join("steamuser/AppData/Local/Programs/Revival");
+        let _ = fs::create_dir_all(&steam_rev);
+        let _ = fs::write(steam_rev.join("revival_launcher.exe"), b"");
+
+        let user_rev = users.join("kullanici/AppData/Local/Programs/Revival");
+        let user_bin = user_rev.join("Game/BinaryTr");
+        let _ = fs::create_dir_all(&user_bin);
+        let _ = fs::write(user_rev.join("revival_launcher.exe"), b"");
+        let _ = fs::write(user_bin.join("BinaryTrU.exe"), b"");
+
+        let resolved = resolve_wine_user_dir_for(t.path(), "kullanici");
+        assert_eq!(resolved, users.join("kullanici"));
     }
 }

@@ -493,35 +493,6 @@ pub fn present_preferences_dialog<FRepair, FVerify>(
         });
     }
 
-    {
-        let win_weak = window.downgrade();
-        let cfg = Rc::clone(config_rc);
-        let row_clone = prefix_row.clone();
-        let notify_cb = Rc::clone(&on_config_changed);
-        btn_pick_pfx.connect_clicked(move |_| {
-            let Some(win) = win_weak.upgrade() else {
-                return;
-            };
-            let file_dlg = gtk::FileDialog::builder()
-                .title("Wine Prefix Klasörünü Seçin")
-                .build();
-            let cfg_inner = Rc::clone(&cfg);
-            let row_inner = row_clone.clone();
-            let cb_inner = Rc::clone(&notify_cb);
-            file_dlg.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
-                if let Ok(folder) = res {
-                    if let Some(path) = folder.path() {
-                        row_inner.set_subtitle(&path.display().to_string());
-                        cfg_inner.borrow_mut().prefix_path = path;
-                        let _ = cfg_inner.borrow().save();
-                        cb_inner();
-                    }
-                }
-            });
-        });
-    }
-    group_runner.add(&prefix_row);
-
     // Game directory quick open row
     let game_dir_str = revival_game_dir(&config_rc.borrow().prefix_path)
         .display()
@@ -544,6 +515,48 @@ pub fn present_preferences_dialog<FRepair, FVerify>(
         });
     }
     game_dir_row.add_suffix(&btn_open_game);
+
+    {
+        let win_weak = window.downgrade();
+        let cfg = Rc::clone(config_rc);
+        let row_clone = prefix_row.clone();
+        let game_row_clone = game_dir_row.clone();
+        let notify_cb = Rc::clone(&on_config_changed);
+        let toast_ov = toast_overlay.clone();
+        btn_pick_pfx.connect_clicked(move |_| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let file_dlg = gtk::FileDialog::builder()
+                .title("Wine Prefix Klasörünü Seçin")
+                .build();
+            let cfg_inner = Rc::clone(&cfg);
+            let row_inner = row_clone.clone();
+            let game_row_inner = game_row_clone.clone();
+            let cb_inner = Rc::clone(&notify_cb);
+            let toast_inner = toast_ov.clone();
+            file_dlg.select_folder(Some(&win), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(raw_path) = folder.path() {
+                        let path = crate::prefix::normalize_prefix_path(&raw_path);
+                        if path != raw_path {
+                            toast_inner.add_toast(adw::Toast::new(&format!(
+                                "Wine prefix kökü algılandı: {}",
+                                path.display()
+                            )));
+                        }
+                        row_inner.set_subtitle(&path.display().to_string());
+                        game_row_inner
+                            .set_subtitle(&revival_game_dir(&path).display().to_string());
+                        cfg_inner.borrow_mut().prefix_path = path;
+                        let _ = cfg_inner.borrow().save();
+                        cb_inner();
+                    }
+                }
+            });
+        });
+    }
+    group_runner.add(&prefix_row);
     group_runner.add(&game_dir_row);
     page_compat.add(&group_runner);
 
@@ -693,7 +706,7 @@ pub fn present_preferences_dialog<FRepair, FVerify>(
     let row_verify = adw::ActionRow::builder()
         .title("Oyun Dosyalarını Doğrula (SHA-256)")
         .subtitle(
-            "Tüm 168 oyun dosyasını resmi sunucu özetleriyle karşılaştırır ve eksikleri indirir",
+            "Tüm oyun dosyalarını resmi sunucu özetleriyle karşılaştırır ve eksikleri indirir",
         )
         .build();
     let btn_verify = gtk::Button::with_label("Şimdi Doğrula");

@@ -127,10 +127,17 @@ pub enum PatchProgress {
 }
 
 pub fn build_http_client() -> Result<Client, String> {
+    build_http_client_with_timeouts(Duration::from_secs(12), Duration::from_secs(180))
+}
+
+pub fn build_http_client_with_timeouts(
+    connect: Duration,
+    total: Duration,
+) -> Result<Client, String> {
     Client::builder()
         .user_agent(concat!("goley-revival-linux/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(180))
+        .connect_timeout(connect)
+        .timeout(total)
         .build()
         .map_err(|e| format!("HTTP istemcisi oluşturulamadı: {}", e))
 }
@@ -220,7 +227,15 @@ pub fn fetch_news_detail(id: &str) -> Result<NewsDetail, String> {
 
 pub fn fetch_remote_manifests() -> Result<RemoteManifests, String> {
     let client = build_http_client()?;
+    fetch_remote_manifests_with_client(&client)
+}
 
+pub fn fetch_remote_manifests_quick() -> Result<RemoteManifests, String> {
+    let client = build_http_client_with_timeouts(Duration::from_secs(4), Duration::from_secs(8))?;
+    fetch_remote_manifests_with_client(&client)
+}
+
+fn fetch_remote_manifests_with_client(client: &Client) -> Result<RemoteManifests, String> {
     let launcher_resp = client
         .get(format!("{}/api/v1/patch/launcher", API_BASE))
         .send()
@@ -258,15 +273,46 @@ pub fn fetch_remote_manifests() -> Result<RemoteManifests, String> {
     })
 }
 
+/// Manifest yollarındaki Windows ters eğik çizgilerini normalize eder ve
+/// geçersiz `..` veya kök öneklerini güvenli biçimde temizler.
+fn normalize_manifest_rel_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn extract_pristine_hashes(
+    manifests: &RemoteManifests,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for f in &manifests.game.files {
+        let normalized = normalize_manifest_rel_path(&f.path);
+        if let Some(canonical) = crate::userdata::PROTECTED_FILES
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(&normalized))
+        {
+            map.insert((*canonical).to_string(), f.sha256.to_lowercase());
+        }
+    }
+    map
+}
+
 /// Oyunun kendi yazdığı/yeniden yazdığı dosyalar (Option.ini, shader'lar vb.) manifestteki varsayılandan
 /// farklı boyutta olur; var olduktan sonra "eksik/güncel değil" sayılmamalı.
 fn is_user_settings_file(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
+    let norm = normalize_manifest_rel_path(rel);
+    let lower = norm.to_ascii_lowercase();
     // Oyun, shader dosyalarının ilk satırındaki `#line` yolunu kendi kurulum yoluyla
     // yeniden yazar; boyut manifestten farklı çıkar ama içerik aynıdır.
-    let is_game_rewritten_shader = norm.starts_with("Data/DefaultShader/") && norm.ends_with(".hlsl");
+    let is_game_rewritten_shader =
+        lower.starts_with("data/defaultshader/") && lower.ends_with(".hlsl");
     is_game_rewritten_shader
-        || crate::userdata::PROTECTED_FILES.iter().any(|p| p.eq_ignore_ascii_case(&norm))
+        || crate::userdata::PROTECTED_FILES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&norm))
 }
 
 pub fn check_install_status_fast(prefix: &Path, manifests: &RemoteManifests) -> LocalInstallState {
@@ -292,7 +338,8 @@ pub fn check_install_status_fast(prefix: &Path, manifests: &RemoteManifests) -> 
     let mut download_bytes = 0u64;
 
     for f in &manifests.launcher.files {
-        let local_path = rev_root.join(&f.path);
+        let rel = normalize_manifest_rel_path(&f.path);
+        let local_path = rev_root.join(&rel);
         match fs::metadata(&local_path) {
             Ok(meta) if meta.is_file() && meta.len() == f.size => {}
             _ => {
@@ -303,8 +350,12 @@ pub fn check_install_status_fast(prefix: &Path, manifests: &RemoteManifests) -> 
     }
 
     for f in &manifests.game.files {
-        let local_path = game_dir.join(&f.path);
-        if is_user_settings_file(&f.path) && local_path.is_file() {
+        let rel = normalize_manifest_rel_path(&f.path);
+        let local_path = game_dir.join(&rel);
+        if is_user_settings_file(&rel)
+            && (local_path.is_file()
+                || crate::userdata::find_case_insensitive_file(&game_dir, &rel).is_some())
+        {
             continue;
         }
         match fs::metadata(&local_path) {
@@ -353,21 +404,36 @@ where
     fs::create_dir_all(&game_dir).map_err(|e| format!("Oyun dizini açılamadı: {}", e))?;
 
     let mut all_targets = Vec::with_capacity(manifests.launcher.files.len() + manifests.game.files.len());
+    let mut seen_dests = std::collections::HashSet::new();
     for f in &manifests.launcher.files {
-        all_targets.push(DownloadTask {
-            dest_path: rev_root.join(&f.path),
-            rel_name: f.path.clone(),
-            size: f.size,
-            sha256: f.sha256.to_lowercase(),
-        });
+        let rel = normalize_manifest_rel_path(&f.path);
+        if rel.is_empty() {
+            continue;
+        }
+        let dest = rev_root.join(&rel);
+        if seen_dests.insert(dest.clone()) {
+            all_targets.push(DownloadTask {
+                dest_path: dest,
+                rel_name: rel,
+                size: f.size,
+                sha256: f.sha256.to_lowercase(),
+            });
+        }
     }
     for f in &manifests.game.files {
-        all_targets.push(DownloadTask {
-            dest_path: game_dir.join(&f.path),
-            rel_name: f.path.clone(),
-            size: f.size,
-            sha256: f.sha256.to_lowercase(),
-        });
+        let rel = normalize_manifest_rel_path(&f.path);
+        if rel.is_empty() {
+            continue;
+        }
+        let dest = game_dir.join(&rel);
+        if seen_dests.insert(dest.clone()) {
+            all_targets.push(DownloadTask {
+                dest_path: dest,
+                rel_name: rel,
+                size: f.size,
+                sha256: f.sha256.to_lowercase(),
+            });
+        }
     }
 
     let total_count = all_targets.len();
@@ -392,7 +458,9 @@ where
                     false
                 }
             }
-            _ => true,
+            _ => !(is_user_settings_file(&task.rel_name)
+                && crate::userdata::find_case_insensitive_file(&game_dir, &task.rel_name)
+                    .is_some()),
         };
 
         if needs_dl {
@@ -403,6 +471,7 @@ where
     let files_total = to_download.len();
     if files_total == 0 {
         install_ncrypt_shims(prefix)?;
+        let _ = crate::userdata::restore(prefix);
         return Ok(0);
     }
 
@@ -503,6 +572,7 @@ where
 
     // Ensure our x64 + x86 ncrypt.dll shims are freshly deployed after patching!
     install_ncrypt_shims(prefix)?;
+    let _ = crate::userdata::restore(prefix);
 
     Ok(files_total)
 }
@@ -694,6 +764,11 @@ fn download_single_object(
         fs::create_dir_all(parent).map_err(|e| format!("Klasör hatası ({}): {}", task.rel_name, e))?;
     }
 
+    // Remove dangling symlink at destination if present (e.g. broken Wine/Proton links)
+    if task.dest_path.symlink_metadata().is_ok() && !task.dest_path.exists() {
+        let _ = fs::remove_file(&task.dest_path);
+    }
+
     let url = format!("{}objects/{}", patch_base, task.sha256);
     let mut resp = client
         .get(&url)
@@ -703,6 +778,10 @@ fn download_single_object(
         .map_err(|e| format!("CDN HTTP hatası ({}): {}", task.rel_name, e))?;
 
     let tmp_path = part_path_for(&task.dest_path);
+    if let Some(parent) = tmp_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Klasör hatası ({}): {}", task.rel_name, e))?;
+    }
+    let _ = fs::remove_file(&tmp_path);
     let mut out_file = fs::File::create(&tmp_path)
         .map_err(|e| format!("Dosya oluşturulamadı ({}): {}", task.rel_name, e))?;
 
@@ -936,7 +1015,9 @@ pub fn perform_launcher_self_update(info: &LauncherReleaseInfo) -> Result<PathBu
                 return Err("İndirilen AppImage dosyası geçersiz görünüyor.".to_string());
             }
 
-            let tmp_path = appimage_path.with_extension(format!("update_tmp_{}", std::process::id()));
+            let mut tmp_name = appimage_path.as_os_str().to_owned();
+            tmp_name.push(format!(".update_tmp_{}", std::process::id()));
+            let tmp_path = PathBuf::from(tmp_name);
             fs::write(&tmp_path, &bytes)
                 .map_err(|e| format!("Geçici AppImage yazılamadı: {}", e))?;
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
@@ -1252,5 +1333,12 @@ mod tests {
         );
         assert_eq!(count, 0);
         assert_eq!(res.unwrap_err(), "İndirme iptal edildi");
+    }
+
+    #[test]
+    fn test_normalize_manifest_rel_path() {
+        assert_eq!(normalize_manifest_rel_path("Data\\Option.ini"), "Data/Option.ini");
+        assert_eq!(normalize_manifest_rel_path("/BinaryTr/../Data/./Option.ini"), "BinaryTr/Data/Option.ini");
+        assert_eq!(normalize_manifest_rel_path("Data/Stadium.VLD"), "Data/Stadium.VLD");
     }
 }

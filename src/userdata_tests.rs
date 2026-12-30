@@ -177,3 +177,55 @@ fn test_missing_files_do_not_panic() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_case_insensitive_capture_and_duplicate_cleanup_on_restore() {
+    let (base, game, storage) = setup_test_dirs();
+    let default_bytes = b"[Option]\nFullScreen=0\n";
+    let default_sha = hex::encode(Sha256::digest(default_bytes));
+    let mut pristine = HashMap::new();
+    pristine.insert("Data/Option.ini".to_string(), default_sha);
+
+    // Simulate Wine writing lowercase option.ini next to pristine Option.ini
+    let custom_bytes = b"[Option]\nFullScreen=2\nScreenWidth=1920\n";
+    atomic_write_file(&game.join("Data/Option.ini"), default_bytes).ok();
+    atomic_write_file(&game.join("Data/option.ini"), custom_bytes).ok();
+
+    let cap_msgs = capture_user_modified(&game, &storage, &pristine);
+    assert_eq!(cap_msgs.len(), 1);
+    assert_eq!(
+        fs::read(storage.join("Data/Option.ini")).ok(),
+        Some(custom_bytes.to_vec())
+    );
+
+    // Overwrite canonical with pristine again, leave lowercase duplicate too
+    atomic_write_file(&game.join("Data/Option.ini"), default_bytes).ok();
+    atomic_write_file(&game.join("Data/option.ini"), b"stale").ok();
+
+    let res_msgs = restore_from(&storage, &game);
+    assert_eq!(res_msgs.len(), 1);
+    assert_eq!(
+        fs::read(game.join("Data/Option.ini")).ok(),
+        Some(custom_bytes.to_vec())
+    );
+    assert!(
+        !game.join("Data/option.ini").exists(),
+        "Büyük/küçük harf çakışan kopya dosya Wine için temizlenmeli"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_pristine_hash_cache_roundtrip() {
+    let (base, _game, storage) = setup_test_dirs();
+    let mut pristine = HashMap::new();
+    pristine.insert("Data/Option.ini".to_string(), "abc123".to_string());
+    pristine.insert("Data/FavoriteInfo.ini".to_string(), "def456".to_string());
+
+    save_pristine_cache_to(&storage, &pristine);
+    let loaded = load_pristine_cache_from(&storage);
+    assert_eq!(loaded, pristine);
+
+    let _ = fs::remove_dir_all(&base);
+}
