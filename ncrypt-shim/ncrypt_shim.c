@@ -52,6 +52,30 @@ void __main(void) {}
 #ifndef LWA_ALPHA
 #define LWA_ALPHA 0x00000002
 #endif
+#ifndef WS_EX_DLGMODALFRAME
+#define WS_EX_DLGMODALFRAME 0x00000001L
+#endif
+#ifndef WS_EX_WINDOWEDGE
+#define WS_EX_WINDOWEDGE 0x00000100L
+#endif
+#ifndef WS_EX_CLIENTEDGE
+#define WS_EX_CLIENTEDGE 0x00000200L
+#endif
+#ifndef WS_EX_STATICEDGE
+#define WS_EX_STATICEDGE 0x00020000L
+#endif
+#ifndef SWP_FRAMECHANGED
+#define SWP_FRAMECHANGED 0x0020
+#endif
+#ifndef SWP_SHOWWINDOW
+#define SWP_SHOWWINDOW 0x0040
+#endif
+#ifndef SWP_NOOWNERZORDER
+#define SWP_NOOWNERZORDER 0x0200
+#endif
+#ifndef MONITOR_DEFAULTTOPRIMARY
+#define MONITOR_DEFAULTTOPRIMARY 0x00000001
+#endif
 
 enum ObjType {
     OBJ_PROV     = 1,
@@ -447,8 +471,11 @@ SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE hKey, DWORD dwFlags) {
 
 typedef struct {
     DWORD pid;
+    BOOL includeHidden;
     HWND found;
 } FindLauncherCtx;
+
+static HWND g_launcherHwnd = NULL;
 
 static BOOL CALLBACK enum_launcher_windows_cb(HWND hwnd, LPARAM lParam) {
     FindLauncherCtx *ctx = (FindLauncherCtx *)lParam;
@@ -457,7 +484,8 @@ static BOOL CALLBACK enum_launcher_windows_cb(HWND hwnd, LPARAM lParam) {
     WCHAR cls[128];
     RECT rc;
 
-    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return TRUE;
+    if (!hwnd || !IsWindow(hwnd)) return TRUE;
+    if (!ctx->includeHidden && !IsWindowVisible(hwnd)) return TRUE;
 
     GetWindowThreadProcessId(hwnd, &wndPid);
     if (wndPid != ctx->pid) return TRUE;
@@ -480,11 +508,20 @@ static BOOL CALLBACK enum_launcher_windows_cb(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static HWND find_launcher_hwnd(void) {
+static HWND find_launcher_hwnd(BOOL includeHidden) {
     FindLauncherCtx ctx;
+    if (g_launcherHwnd && IsWindow(g_launcherHwnd)) {
+        if (includeHidden || IsWindowVisible(g_launcherHwnd)) {
+            return g_launcherHwnd;
+        }
+    }
     ctx.pid = GetCurrentProcessId();
+    ctx.includeHidden = includeHidden;
     ctx.found = NULL;
     EnumWindows(enum_launcher_windows_cb, (LPARAM)&ctx);
+    if (ctx.found) {
+        g_launcherHwnd = ctx.found;
+    }
     return ctx.found;
 }
 
@@ -528,6 +565,7 @@ static void focus_qwindow_internal(HWND hwnd) {
 static void click_client_point(HWND hwnd, int x, int y) {
     LPARAM lp = MAKELPARAM(x, y);
     PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp);
+    Sleep(10);
     PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
     Sleep(30);
     PostMessageW(hwnd, WM_LBUTTONUP, 0, lp);
@@ -565,8 +603,9 @@ static void get_launcher_dims(HWND hwnd, int *outW, int *outH) {
         *outW = rc.right - rc.left;
         *outH = rc.bottom - rc.top;
     } else {
-        *outW = 988;
-        *outH = 603;
+        /* launcher-1.0.48+ default themed client dimensions */
+        *outW = 1000;
+        *outH = 541;
     }
 }
 
@@ -576,11 +615,10 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
     BOOL uiSleeping = FALSE;
     WCHAR dir[MAX_PATH];
     WCHAR cmdPath[MAX_PATH];
-    DWORD tick = 0;
     (void)param;
 
     /* Yield briefly before polling IPC */
-    Sleep(30);
+    Sleep(20);
 
     zero_mem(allowWin, sizeof(allowWin));
     if (GetEnvironmentVariableW(L"GOLEY_ALLOW_WINDOW", allowWin, 15) > 0 && allowWin[0] == L'1') {
@@ -592,7 +630,7 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
     write_bridge_status("BRIDGE_READY\n");
 
     for (;;) {
-        HWND hwnd = find_launcher_hwnd();
+        HWND hwnd = find_launcher_hwnd(uiSleeping);
         if (hwnd && hideWindow) {
             if (uiSleeping) {
                 if (IsWindowVisible(hwnd)) {
@@ -603,8 +641,8 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
             }
         }
 
-        /* Check for IPC commands every ~50ms */
-        if ((tick % 2) == 0) {
+        /* Poll IPC commands every tick (~30ms awake, ~120ms while game is running) */
+        {
             HANDLE hCmd = CreateFileW(
                 cmdPath,
                 GENERIC_READ,
@@ -617,37 +655,52 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
             if (hCmd != INVALID_HANDLE_VALUE) {
                 char buf[1024];
                 DWORD rd = 0;
+                BOOL isQuit, isSleep, isWake, isPlay, isLogin;
                 zero_mem(buf, sizeof(buf));
                 ReadFile(hCmd, buf, sizeof(buf) - 1, &rd, NULL);
                 CloseHandle(hCmd);
-                DeleteFileW(cmdPath);
 
                 /* Strip trailing CR/LF */
                 while (rd > 0 && (buf[rd - 1] == '\n' || buf[rd - 1] == '\r')) {
                     buf[--rd] = 0;
                 }
 
-                if (str_starts_with_a(buf, "QUIT")) {
+                isQuit  = str_starts_with_a(buf, "QUIT");
+                isSleep = str_starts_with_a(buf, "SLEEP_UI");
+                isWake  = str_starts_with_a(buf, "WAKE_UI");
+                isPlay  = str_starts_with_a(buf, "PLAY");
+                isLogin = str_starts_with_a(buf, "LOGIN\t");
+
+                /* Keep PLAY / LOGIN queued if the launcher window is not visible yet. */
+                if ((isPlay || isLogin) && !hwnd) {
+                    Sleep(30);
+                    continue;
+                }
+
+                DeleteFileW(cmdPath);
+
+                if (isQuit) {
                     write_bridge_status("ACK_QUIT\n");
                     if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     Sleep(100);
                     ExitProcess(0);
-                } else if (str_starts_with_a(buf, "SLEEP_UI")) {
+                } else if (isSleep) {
                     uiSleeping = TRUE;
                     g_lastCloakedHwnd = NULL;
                     if (hwnd && hideWindow) ShowWindow(hwnd, SW_HIDE);
                     write_bridge_status("ACK_SLEEP_UI\n");
-                } else if (str_starts_with_a(buf, "WAKE_UI")) {
+                } else if (isWake) {
                     uiSleeping = FALSE;
                     g_lastCloakedHwnd = NULL;
+                    if (!hwnd) hwnd = find_launcher_hwnd(TRUE);
                     if (hwnd && hideWindow) {
                         ShowWindow(hwnd, SW_SHOWNA);
                         cloak_launcher_hwnd(hwnd);
                     }
                     write_bridge_status("ACK_WAKE_UI\n");
-                } else if (str_starts_with_a(buf, "PLAY") && hwnd) {
-                    int w, h;
-                    if (uiSleeping) {
+                } else if (isPlay && hwnd) {
+                    int w, h, playX, playY;
+                    if (uiSleeping || !IsWindowVisible(hwnd)) {
                         uiSleeping = FALSE;
                         g_lastCloakedHwnd = NULL;
                         ShowWindow(hwnd, SW_SHOWNA);
@@ -657,10 +710,23 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
                     get_launcher_dims(hwnd, &w, &h);
                     focus_qwindow_internal(hwnd);
                     Sleep(20);
-                    /* StartButton center in Main.qml footer actionSlot */
-                    click_client_point(hwnd, w - 100, h - 66);
+                    /*
+                     * launcher-1.0.48+ ("Goley Kış" themed window: 1000x541, ratio ~1.85)
+                     * places Theme.t.play at (x=622..888, y=400..522), center (755, 461).
+                     * Legacy Main.qml (988x603, ratio ~1.64) placed StartButton at
+                     * (w - 100, h - 66) = (888, 537). Aspect ratio distinguishes the two
+                     * layouts cleanly even under DPI scaling.
+                     */
+                    if (w * 100 >= h * 174) {
+                        playX = (w * 755) / 1000;
+                        playY = (h * 461) / 541;
+                    } else {
+                        playX = (w * 888) / 988;
+                        playY = (h * 537) / 603;
+                    }
+                    click_client_point(hwnd, playX, playY);
                     write_bridge_status("ACK_PLAY\n");
-                } else if (str_starts_with_a(buf, "LOGIN\t") && hwnd) {
+                } else if (isLogin && hwnd) {
                     /* Format: LOGIN\t<username>\t<password> */
                     char *user = buf + 6;
                     char *tab = user;
@@ -674,7 +740,7 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
                     }
 
                     if (pass) {
-                        if (uiSleeping) {
+                        if (uiSleeping || !IsWindowVisible(hwnd)) {
                             uiSleeping = FALSE;
                             g_lastCloakedHwnd = NULL;
                             ShowWindow(hwnd, SW_SHOWNA);
@@ -713,8 +779,7 @@ static DWORD WINAPI headless_bridge_thread(LPVOID param) {
             }
         }
 
-        tick++;
-        Sleep(50);
+        Sleep(uiSleeping ? 120 : 30);
     }
     return 0;
 }
@@ -1200,7 +1265,7 @@ static void compute_render_and_window_dims(
     int *outWinW,
     int *outWinH)
 {
-    int renW = 1024, renH = 768;
+    int renW = 0, renH = 0;
     int winW = 0, winH = 0;
     DWORD_PTR app = *(DWORD_PTR *)0x012baa04u;
 
@@ -1214,13 +1279,18 @@ static void compute_render_and_window_dims(
                 renW = rw;
                 renH = rh;
             }
-        } else if (opt) {
+        }
+        if ((renW <= 0 || renH <= 0) && opt) {
             int ow = *(int *)(opt + 0x08);
             int oh = *(int *)(opt + 0x0c);
             if (ow > 0 && oh > 0) {
                 renW = ow;
                 renH = oh;
             }
+        }
+        if (renW <= 0 || renH <= 0) {
+            renW = 1024;
+            renH = 768;
         }
         if (renW < 1024) renW = 1024;
         if (renH < 768)  renH = 768;
@@ -1244,6 +1314,9 @@ static void compute_render_and_window_dims(
                 }
             }
         }
+    } else {
+        renW = 1024;
+        renH = 768;
     }
 
     if (winW <= 0) winW = renW;
@@ -1280,6 +1353,71 @@ static void WINAPI goley_scale_wheel_event(
     compute_render_and_window_dims(winObj, &renW, &renH, &winW, &winH);
     *px = (*px) * (float)renW / (float)winW;
     *py = (*py) * (float)renH / (float)winH;
+}
+
+/*
+ * Replaces BinaryTrU.exe's UpdateWindowPos mode-2 (borderless fullscreen) body
+ * at 0x00d36843.  The original code omitted SWP_FRAMECHANGED and left extended
+ * frame styles intact, causing Wine's X11/Wayland drivers to keep window
+ * decorations / panel offsets — making the game appear windowed and shifting
+ * Scaleform mouse hit-testing vertically away from the cursor.
+ */
+static void WINAPI goley_apply_borderless_window(BYTE *winObj) {
+    HWND hwnd;
+    HMONITOR hMon;
+    MONITORINFO mi;
+    int monW = 0, monH = 0;
+    LONG exStyle, newExStyle;
+
+    if (!winObj) return;
+    hwnd = *(HWND *)(winObj + 0x04);
+    if (!hwnd) return;
+
+    hMon = MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY);
+    if (hMon) {
+        zero_mem(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            monW = mi.rcMonitor.right - mi.rcMonitor.left;
+            monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        }
+    }
+    if (monW <= 0 || monH <= 0) {
+        monW = GetSystemMetrics(SM_CXSCREEN);
+        monH = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (monW <= 0 || monH <= 0) {
+        monW = *(int *)(winObj + 0x88);
+        monH = *(int *)(winObj + 0x8c);
+    }
+    if (monW <= 0 || monH <= 0) return;
+
+    *(int *)(winObj + 0x88) = monW;
+    *(int *)(winObj + 0x8c) = monH;
+    *(int *)(winObj + 0xc8) = monW;
+    *(int *)(winObj + 0xcc) = monH;
+
+    /* Force borderless popup style (WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) */
+    SetWindowLongA(hwnd, GWL_STYLE, (LONG)0x96000000u);
+    *(DWORD *)(winObj + 0x98) = 0x96000000u;
+
+    /* Strip extended frame edges so Wine triggers true undecorated fullscreen */
+    exStyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
+    newExStyle = exStyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE |
+                             WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+    if (newExStyle != exStyle) {
+        SetWindowLongA(hwnd, GWL_EXSTYLE, newExStyle);
+    }
+
+    SetWindowPos(
+        hwnd,
+        HWND_TOP,
+        0,
+        0,
+        monW,
+        monH,
+        SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+    );
 }
 
 typedef struct {
@@ -1602,6 +1740,43 @@ static void install_game_display_patches(void) {
             patch_code_bytes((BYTE *)0x00d36ae0u, exp_d36ae0, thunk1, sizeof(thunk1));
             patch_code_bytes((BYTE *)0x00d36b00u, exp_d36b00, thunk2, sizeof(thunk2));
             patch_code_bytes((BYTE *)0x00d38be5u, exp_d38be5, jmpWheel, sizeof(jmpWheel));
+        }
+    }
+
+    /*
+     * 4. Patch UpdateWindowPos (0x00d36800):
+     *    - 0x00d36843 (mode 2 / borderless fullscreen): route through
+     *      goley_apply_borderless_window so WS_POPUP + cleared WS_EX_*EDGE +
+     *      SWP_FRAMECHANGED at (0, 0, monW, monH) are always applied cleanly on
+     *      Wine X11/Wayland (fixes windowed startup & vertical cursor offset).
+     *    - 0x00d36ab2 (mode 0 / windowed): add SWP_FRAMECHANGED (0x40 -> 0x60)
+     *      so switching back to windowed mode recalculates the frame properly.
+     */
+    {
+        static const BYTE exp_d36843[64] = {
+            0x8B, 0x86, 0x8C, 0x00, 0x00, 0x00, 0x6A, 0x40, 0x50, 0x51, 0x8B, 0x4E, 0x04, 0x57, 0x57, 0x6A,
+            0xFE, 0x51, 0xFF, 0x15, 0x3C, 0x95, 0xEB, 0x00, 0x8B, 0x8E, 0x8C, 0x00, 0x00, 0x00, 0x8B, 0x86,
+            0x88, 0x00, 0x00, 0x00, 0x8B, 0x56, 0x04, 0x6A, 0x01, 0x51, 0x50, 0x57, 0x57, 0x52, 0x89, 0x86,
+            0xC8, 0x00, 0x00, 0x00, 0x89, 0x8E, 0xCC, 0x00, 0x00, 0x00, 0xFF, 0x15, 0xB0, 0x94, 0xEB, 0x00
+        };
+        static const BYTE exp_d36aaf[9] = {
+            0x8B, 0x45, 0xF0, 0x6A, 0x40, 0x2B, 0xD1, 0x52, 0x2B
+        };
+        static const BYTE rep_d36ab2[2] = { 0x6A, 0x60 };
+
+        if (mem_eq((const BYTE *)0x00d36843u, exp_d36843, sizeof(exp_d36843))) {
+            BYTE thunkBorderless[10] = {
+                0x56,                         /* push esi (winObj) */
+                0xB8, 0x00, 0x00, 0x00, 0x00, /* mov eax, goley_apply_borderless_window */
+                0xFF, 0xD0,                   /* call eax */
+                0xEB, 0x36                    /* jmp short 0x00d36883 */
+            };
+            *(DWORD *)(thunkBorderless + 2) = (DWORD)(DWORD_PTR)&goley_apply_borderless_window;
+            patch_code_bytes((BYTE *)0x00d36843u, NULL, thunkBorderless, sizeof(thunkBorderless));
+        }
+
+        if (mem_eq((const BYTE *)0x00d36aafu, exp_d36aaf, sizeof(exp_d36aaf))) {
+            patch_code_bytes((BYTE *)0x00d36ab2u, NULL, rep_d36ab2, sizeof(rep_d36ab2));
         }
     }
 }

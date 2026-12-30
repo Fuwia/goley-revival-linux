@@ -37,6 +37,12 @@ class Game:
         self.apis = {}
         self.client_rect_ok = True
         self.client_width, self.client_height = 1920, 1080
+        self.monitor_info_ok = True
+        self.monitor_width, self.monitor_height = 2560, 1440
+        self.win_style = 0x16CA0000
+        self.win_exstyle = 0x00040301  # APPWINDOW | CLIENTEDGE | WINDOWEDGE | DLGMODALFRAME
+        self.set_window_long_calls = []
+        self.set_window_pos_calls = []
         for path in (ARGS.game, ARGS.dll):
             pe = pefile.PE(str(path))
             base = pe.OPTIONAL_HEADER.ImageBase
@@ -98,6 +104,9 @@ class Game:
             'GetCurrentProcess': 0, 'DisableThreadLibraryCalls': 1,
             'GetEnvironmentVariableW': 3, 'GetClientRect': 2,
             'lstrlenW': 1,
+            'MonitorFromWindow': 2, 'GetMonitorInfoW': 2,
+            'GetSystemMetrics': 1, 'GetWindowLongA': 2,
+            'SetWindowLongA': 3, 'SetWindowPos': 7,
         }
         if name not in counts:
             raise AssertionError('Unexpected Win32 call: ' + name)
@@ -125,6 +134,53 @@ class Game:
             result = 0
             while u.mem_read(args[0] + result * 2, 2) != b'\0\0':
                 result += 1
+        elif name == 'MonitorFromWindow':
+            result = 0x1001 if self.monitor_info_ok else 0
+        elif name == 'GetMonitorInfoW':
+            if self.monitor_info_ok:
+                # MONITORINFO: cbSize(4), rcMonitor(16), rcWork(16), dwFlags(4)
+                u.mem_write(
+                    args[1],
+                    struct.pack(
+                        '<I4i4iI',
+                        40,
+                        0, 0, self.monitor_width, self.monitor_height,
+                        0, 0, self.monitor_width, max(0, self.monitor_height - 40),
+                        1,
+                    ),
+                )
+                result = 1
+            else:
+                result = 0
+        elif name == 'GetSystemMetrics':
+            if args[0] == 0:  # SM_CXSCREEN
+                result = self.monitor_width
+            elif args[0] == 1:  # SM_CYSCREEN
+                result = self.monitor_height
+            else:
+                result = 0
+        elif name == 'GetWindowLongA':
+            if args[1] == 0xffffffec:  # GWL_EXSTYLE (-20)
+                result = self.win_exstyle
+            elif args[1] == 0xfffffff0:  # GWL_STYLE (-16)
+                result = self.win_style
+            else:
+                result = 0
+        elif name == 'SetWindowLongA':
+            self.set_window_long_calls.append(tuple(args))
+            if args[1] == 0xffffffec:
+                prev = self.win_exstyle
+                self.win_exstyle = args[2]
+                result = prev
+            elif args[1] == 0xfffffff0:
+                prev = self.win_style
+                self.win_style = args[2]
+                result = prev
+            else:
+                result = 0
+        elif name == 'SetWindowPos':
+            self.set_window_pos_calls.append(tuple(args))
+            result = 1
         # A legal stdcall implementation may destroy all these registers.
         u.reg_write(UC_X86_REG_ECX, 0xcccccccc)
         u.reg_write(UC_X86_REG_EDX, 0xdddddddd)
@@ -158,6 +214,15 @@ class Game:
         self.put(STACK, 0xfeedface)
         self.u.emu_start(0x00d38be5, 0x00d38b09, count=100000)
         return before, struct.unpack('<3f', self.u.mem_read(EVENT + 8, 12))
+
+    def update_window_pos(self, center_flag=1):
+        callee_regs = (UC_X86_REG_EBX, UC_X86_REG_ESI, UC_X86_REG_EDI, UC_X86_REG_EBP)
+        for r, value in zip(callee_regs, (0x11111111, WINDOW, 0x33333333, 0x44444444)):
+            self.u.reg_write(r, value)
+        before = [self.u.reg_read(r) for r in callee_regs]
+        self.invoke(0x00d36800, (center_flag,))
+        after = [self.u.reg_read(r) for r in callee_regs]
+        return before, after
 
 
 class DisplayThunks(unittest.TestCase):
@@ -208,6 +273,52 @@ class DisplayThunks(unittest.TestCase):
         _, (x, y) = g.mouse(720, 450)
         self.assertAlmostEqual(x, 640)
         self.assertAlmostEqual(y, 400)
+
+    def test_render_holder_zero_falls_back_to_option_dims(self):
+        g = Game()
+        g.put(HOLDER + 0x10, 0)
+        g.put(HOLDER + 0x14, 0)
+        g.put(OPTION + 8, 1600)
+        g.put(OPTION + 12, 900)
+        _, (x, y) = g.mouse(960, 540)
+        self.assertAlmostEqual(x, 800)
+        self.assertAlmostEqual(y, 450)
+
+    def test_borderless_update_window_pos_applies_framechanged_and_strips_edges(self):
+        g = Game()
+        g.monitor_width, g.monitor_height = 2560, 1440
+        before, after = g.update_window_pos(1)
+        self.assertEqual(after, before)
+        self.assertEqual(g.u.reg_read(UC_X86_REG_ESP), STACK + 8)  # return + ret 4
+        # Window object dimensions updated to primary monitor
+        self.assertEqual(g.get(WINDOW + 0x88), 2560)
+        self.assertEqual(g.get(WINDOW + 0x8c), 1440)
+        self.assertEqual(g.get(WINDOW + 0xc8), 2560)
+        self.assertEqual(g.get(WINDOW + 0xcc), 1440)
+        self.assertEqual(g.get(WINDOW + 0x98), 0x96000000)
+        # Style forced to WS_POPUP|WS_VISIBLE|WS_CLIPSIBLINGS|WS_CLIPCHILDREN
+        self.assertEqual(g.win_style, 0x96000000)
+        # Extended frame edges stripped while WS_EX_APPWINDOW preserved
+        self.assertEqual(g.win_exstyle, 0x00040000)
+        # SetWindowPos invoked with HWND_TOP, (0, 0, 2560, 1440), SWP_FRAMECHANGED|SWP_SHOWWINDOW|SWP_NOOWNERZORDER
+        self.assertEqual(len(g.set_window_pos_calls), 1)
+        self.assertEqual(g.set_window_pos_calls[0], (1, 0, 0, 0, 2560, 1440, 0x0260))
+
+    def test_borderless_update_window_pos_falls_back_to_system_metrics(self):
+        g = Game()
+        g.monitor_info_ok = False
+        g.monitor_width, g.monitor_height = 1920, 1080
+        before, after = g.update_window_pos(1)
+        self.assertEqual(after, before)
+        self.assertEqual(g.set_window_pos_calls[0], (1, 0, 0, 0, 1920, 1080, 0x0260))
+
+    def test_windowed_update_window_pos_sets_swp_framechanged(self):
+        g = Game()
+        self.assertEqual(bytes(g.u.mem_read(0x00d36ab2, 2)), b'\x6a\x60')
+
+    def test_does_not_overwrite_modified_borderless_site(self):
+        g = Game(corrupt=0x00d36843)
+        self.assertEqual(bytes(g.u.mem_read(0x00d36843, 2)), b'\xcc\x86')
 
     def test_does_not_overwrite_modified_wheel_site(self):
         g = Game(corrupt=0x00d38be5)
