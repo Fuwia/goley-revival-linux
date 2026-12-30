@@ -157,6 +157,16 @@ pub fn stop_running_game(prefix: &Path) {
             .args(["-15", &pid.to_string()])
             .status();
     }
+    for _ in 0..10 {
+        if find_running_pids().0.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let pristine = userdata::load_pristine_cache();
+    if !pristine.is_empty() {
+        let _ = userdata::capture(prefix, &pristine);
+    }
 }
 
 fn stop_launcher_only(prefix: &Path) {
@@ -221,10 +231,11 @@ fn detect_runner_version(kind: &RunnerKind) -> String {
 pub fn launch_headless_session(
     cfg: AppConfig,
     creds: Option<LoginCredentials>,
+    pristine_hashes: Option<std::collections::HashMap<String, String>>,
     tx: Sender<RunnerEvent>,
 ) {
     std::thread::spawn(move || {
-        if let Err(err) = run_session_inner(&cfg, creds, &tx) {
+        if let Err(err) = run_session_inner(&cfg, creds, pristine_hashes, &tx) {
             let _ = tx.send_blocking(RunnerEvent::LogLine(format!(
                 "[goley-revival-linux] Başlatma hatası: {}",
                 err
@@ -234,9 +245,42 @@ pub fn launch_headless_session(
     });
 }
 
+fn resolve_pristine_hashes(
+    provided: Option<std::collections::HashMap<String, String>>,
+    tx: &Sender<RunnerEvent>,
+) -> std::collections::HashMap<String, String> {
+    if let Some(map) = provided {
+        if !map.is_empty() {
+            userdata::save_pristine_cache(&map);
+            return map;
+        }
+    }
+
+    let cached = userdata::load_pristine_cache();
+    if !cached.is_empty() {
+        return cached;
+    }
+
+    match crate::api::fetch_remote_manifests_quick() {
+        Ok(manifests) => {
+            let map = crate::api::extract_pristine_hashes(&manifests);
+            userdata::save_pristine_cache(&map);
+            map
+        }
+        Err(err) => {
+            let _ = tx.send_blocking(RunnerEvent::LogLine(format!(
+                "[goley-revival-linux] Resmî sunucu manifestosu alınamadı ({}); oyun ayarları yakalaması bu oturumda atlanıyor.",
+                err
+            )));
+            std::collections::HashMap::new()
+        }
+    }
+}
+
 fn run_session_inner(
     cfg: &AppConfig,
     creds: Option<LoginCredentials>,
+    pristine_hashes: Option<std::collections::HashMap<String, String>>,
     tx: &Sender<RunnerEvent>,
 ) -> Result<(), String> {
     let prefix = &cfg.prefix_path;
@@ -251,28 +295,7 @@ fn run_session_inner(
         std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "bilinmiyor".into()),
     )));
 
-    let pristine: std::collections::HashMap<String, String> = match crate::api::fetch_remote_manifests() {
-        Ok(manifests) => {
-            let mut map = std::collections::HashMap::new();
-            for f in &manifests.game.files {
-                let normalized = f.path.replace('\\', "/");
-                if let Some(canonical) = userdata::PROTECTED_FILES
-                    .iter()
-                    .find(|p| p.eq_ignore_ascii_case(&normalized))
-                {
-                    map.insert((*canonical).to_string(), f.sha256.to_lowercase());
-                }
-            }
-            map
-        }
-        Err(err) => {
-            let _ = tx.send_blocking(RunnerEvent::LogLine(format!(
-                "[goley-revival-linux] Resmî sunucu manifestosu alınamadı ({}); oyun ayarları yakalaması bu oturumda atlanıyor.",
-                err
-            )));
-            std::collections::HashMap::new()
-        }
-    };
+    let pristine = resolve_pristine_hashes(pristine_hashes, tx);
 
     for msg in userdata::capture(prefix, &pristine) {
         let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
@@ -289,9 +312,11 @@ fn run_session_inner(
     install_ncrypt_shims(prefix)?;
 
     let (existing_game_pid, mut existing_launcher_pid) = find_running_pids();
+    let log_path = revival_launcher_log_path(prefix);
     if let Some(gpid) = existing_game_pid {
+        let initial_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let _ = tx.send_blocking(RunnerEvent::GameRunning { pid: gpid });
-        monitor_until_exit(prefix, &pristine, tx);
+        monitor_until_exit(prefix, &pristine, &log_path, initial_offset, Some(tx));
         return Ok(());
     }
 
@@ -307,8 +332,9 @@ fn run_session_inner(
         existing_launcher_pid = find_running_pids().1;
     }
 
-    let log_path = revival_launcher_log_path(prefix);
     let mut log_offset: u64 = 0;
+    let wrapper_failed_msg: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
 
     // 2. If revival_launcher.exe is waiting invisibly in background for login credentials
     if existing_launcher_pid.is_some() {
@@ -394,8 +420,14 @@ fn run_session_inner(
             .map_err(|e| format!("Çalıştırıcı başlatılamadı: {}", e))?;
         // Reap the wrapper even if this session returns early to request a login.
         let exit_tx = tx.clone();
+        let failed_slot = std::sync::Arc::clone(&wrapper_failed_msg);
         std::thread::spawn(move || {
             if let Ok(status) = child.wait() {
+                if !status.success() {
+                    if let Ok(mut guard) = failed_slot.lock() {
+                        *guard = Some(format!("{}", status));
+                    }
+                }
                 let _ = exit_tx.send_blocking(RunnerEvent::LogLine(format!(
                     "[goley-revival-linux] Çalıştırıcı işlemi sonlandı: {}",
                     status
@@ -407,7 +439,6 @@ fn run_session_inner(
     // 3. Tail launcher.log and drive the headless bridge state machine
     let start_wait = Instant::now();
     let mut phase_ready = existing_launcher_pid.is_some();
-    let mut restored_settings = existing_launcher_pid.is_some();
     let mut ready_since: Option<Instant> = if existing_launcher_pid.is_some() {
         Some(Instant::now())
     } else {
@@ -424,6 +455,8 @@ fn run_session_inner(
     };
     let mut watch = LaunchWatch::new(existing_launcher_pid.is_some(), initial_phase);
     let mut no_stored_session = false;
+    let mut in_game_login = false;
+    let mut auth_restoring = false;
     let mut login_sent = existing_launcher_pid.is_some() && creds.is_some();
     let mut play_sent_at: Option<Instant> = if existing_launcher_pid.is_some() && creds.is_none() {
         Some(Instant::now())
@@ -469,7 +502,7 @@ fn run_session_inner(
                 gpid
             )));
             let _ = tx.send_blocking(RunnerEvent::GameRunning { pid: gpid });
-            monitor_until_exit(prefix, &pristine, tx);
+            monitor_until_exit(prefix, &pristine, &log_path, log_offset, Some(tx));
             return Ok(());
         }
 
@@ -480,12 +513,25 @@ fn run_session_inner(
             ));
         }
 
-        // No launcher was observed; the wrapper may have failed or startup may be slow.
-        if !watch.seen_launcher && start_wait.elapsed() > Duration::from_secs(20) {
-            return Err(
-                "Resmi başlatıcı 20 sn içinde algılanamadı. Ayarlar'daki Wine/Proton seçimini kontrol edin; ayrıntılar >_ Günlükler penceresinde."
-                    .to_string()
-            );
+        // Fail fast if wrapper exited with an error before launcher appeared;
+        // otherwise allow up to 45s for first-time UMU/Proton prefix initialization.
+        if !watch.seen_launcher {
+            if start_wait.elapsed() >= Duration::from_secs(3) && launcher_pid.is_none() {
+                if let Ok(guard) = wrapper_failed_msg.lock() {
+                    if let Some(ref status_str) = *guard {
+                        return Err(format!(
+                            "Uyumluluk çalıştırıcısı erken sonlandı ({}). Ayarlar'daki Wine/Proton seçimini kontrol edin; ayrıntılar >_ Günlükler penceresinde.",
+                            status_str
+                        ));
+                    }
+                }
+            }
+            if start_wait.elapsed() > Duration::from_secs(45) {
+                return Err(
+                    "Resmi başlatıcı 45 sn içinde algılanamadı. Ayarlar'daki Wine/Proton seçimini kontrol edin; ayrıntılar >_ Günlükler penceresinde."
+                        .to_string(),
+                );
+            }
         }
 
         // Timeout check (allow 150s in case launcher downloads small patches)
@@ -497,138 +543,140 @@ fn run_session_inner(
         }
 
         // Read newly appended lines from launcher.log
-        if let Ok(mut file) = fs::File::open(&log_path) {
-            if let Ok(meta) = file.metadata() {
-                if meta.len() < log_offset {
-                    log_offset = 0;
-                }
-                if meta.len() > log_offset && file.seek(SeekFrom::Start(log_offset)).is_ok() {
-                    let mut reader = BufReader::new(file);
-                    let mut line = String::new();
-                    while let Ok(bytes_read) = reader.read_line(&mut line) {
-                        if bytes_read == 0 {
-                            break;
-                        }
-                        log_offset += bytes_read as u64;
-                        let trimmed = line.trim().to_string();
-                        line.clear();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
+        for trimmed in read_new_log_lines(&log_path, &mut log_offset) {
+            let _ = tx.send_blocking(RunnerEvent::LogLine(trimmed.clone()));
 
-                        let _ = tx.send_blocking(RunnerEvent::LogLine(trimmed.clone()));
-
-                        if trimmed.contains("PatchUpdater: checking") {
-                            watch.phase = "oyun dosyalarının denetlenmesi";
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Oyun dosyaları denetleniyor...".to_string(),
-                                detail: "Resmi sunucu manifestosu doğrulanıyor".to_string(),
-                                pulsing: true,
-                            });
-                        } else if trimmed.contains("phase Verifying -> Downloading")
-                            || trimmed.contains("game files to download")
-                        {
-                            watch.phase = "ek yama dosyalarının indirilmesi";
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Ek yama dosyaları indiriliyor...".to_string(),
-                                detail: trimmed.clone(),
-                                pulsing: true,
-                            });
-                        } else if trimmed.contains("AuthClient: no stored session")
-                            || trimmed.contains("AuthClient: dropping the stored session")
-                            || trimmed.contains("AuthClient: restore request failed")
-                            || trimmed.contains("AuthClient: restore failed")
-                        {
-                            no_stored_session = true;
-                        } else if trimmed.contains("-> Ready") {
-                            watch.phase = "başlatıcının hazır olması";
-                            phase_ready = true;
-                            ready_since = Some(Instant::now());
-                            if !restored_settings {
-                                restored_settings = true;
-                                for msg in userdata::restore(prefix) {
-                                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
-                                }
-                            }
-                        } else if let Some(idx) = trimmed.find("AuthClient: login failed ->") {
-                            let reason = trimmed[idx + "AuthClient: login failed ->".len()..]
-                                .trim()
-                                .to_string();
-                            let _ = tx.send_blocking(RunnerEvent::NeedLogin {
-                                reason: Some(reason),
-                            });
-                            return Ok(());
-                        } else if trimmed.contains("AuthClient: login succeeded") {
-                            no_stored_session = false;
-                            let uname = creds
-                                .as_ref()
-                                .map(|c| c.username.clone())
-                                .unwrap_or_else(|| "Oyuncu".to_string());
-                            let _ =
-                                tx.send_blocking(RunnerEvent::LoginSucceeded { username: uname });
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Giriş başarılı!".to_string(),
-                                detail: "Oyun oturumu başlatılıyor...".to_string(),
-                                pulsing: true,
-                            });
-                            std::thread::sleep(Duration::from_millis(350));
-                            if !restored_settings {
-                                restored_settings = true;
-                                for msg in userdata::restore(prefix) {
-                                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
-                                }
-                            }
-                            send_bridge_command(prefix, "PLAY\n")?;
-                            watch.phase = "OYNA komutuna yanıt";
-                            play_sent_at = Some(Instant::now());
-                            bridge_cmd_sent = true;
-                            last_bridge_progress_at = Instant::now();
-                        } else if trimmed.contains("AuthClient: ticket requested") {
-                            watch.phase = "sunucudan giriş bileti yanıtı";
-                            ticket_requested = true;
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Sunucudan giriş bileti alınıyor...".to_string(),
-                                detail: "Bilet isteği gönderildi, sunucunun yanıtı bekleniyor"
-                                    .to_string(),
-                                pulsing: true,
-                            });
-                        } else if trimmed.contains("AuthClient: ticket issued") {
-                            watch.phase = "oyun başlangıç verisinin hazırlanması (GameLauncher)";
-                            ticket_requested = true;
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Giriş bileti alındı, oyun hazırlanıyor...".to_string(),
-                                detail:
-                                    "Oyun başlangıç verisi hazırlanıyor ve BinaryTrU.exe başlatılıyor"
-                                        .to_string(),
-                                pulsing: true,
-                            });
-                        } else if let Some(idx) = trimmed.find("ticket failed") {
-                            let reason = trimmed[idx..].to_string();
-                            stop_launcher_only(prefix);
-                            return Err(format!("Oyun bileti alınamadı: {}", reason));
-                        } else if trimmed.contains("GameLauncher: cannot start the game")
-                            || trimmed.contains("RevivalLauncher: game launch failed")
-                            || trimmed.contains("GameLauncher: the game failed to start")
-                            || trimmed.contains("GameLauncher: game executable not found")
-                        {
-                            stop_launcher_only(prefix);
-                            return Err(format!(
-                                "Resmi başlatıcı oyunu başlatamadı ({}). Ayrıntılar için >_ Günlükler penceresini açın.",
-                                trimmed
-                            ));
-                        } else if trimmed.contains("GameLauncher: starting the game")
-                            || trimmed.contains("GameLauncher: game started")
-                        {
-                            watch.phase = "oyun işleminin (BinaryTrU.exe) açılması";
-                            ticket_requested = true;
-                            let _ = tx.send_blocking(RunnerEvent::Status {
-                                headline: "Goley Revival açılıyor...".to_string(),
-                                detail: "İyi oyunlar!".to_string(),
-                                pulsing: true,
-                            });
-                        }
-                    }
+            if trimmed.contains("PatchUpdater: checking") {
+                watch.phase = "oyun dosyalarının denetlenmesi";
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Oyun dosyaları denetleniyor...".to_string(),
+                    detail: "Resmi sunucu manifestosu doğrulanıyor".to_string(),
+                    pulsing: true,
+                });
+            } else if trimmed.contains("phase Verifying -> Downloading")
+                || trimmed.contains("game files to download")
+            {
+                phase_ready = false;
+                watch.phase = "ek yama dosyalarının indirilmesi";
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Ek yama dosyaları indiriliyor...".to_string(),
+                    detail: trimmed.clone(),
+                    pulsing: true,
+                });
+            } else if trimmed.contains("AuthClient: restoring the stored session")
+                && !trimmed.contains("failed")
+            {
+                auth_restoring = true;
+            } else if trimmed.contains("the game asks for the login")
+                || trimmed.contains("AuthClient: restoring the stored session failed")
+            {
+                // launcher-1.0.48+: no launcher login form; clicking Play launches
+                // BinaryTrU.exe directly to its in-game login screen.
+                in_game_login = true;
+                no_stored_session = false;
+                auth_restoring = false;
+            } else if trimmed.contains("AuthClient: session resumed") {
+                no_stored_session = false;
+                auth_restoring = false;
+            } else if trimmed.contains("AuthClient: no stored session")
+                || trimmed.contains("AuthClient: dropping the stored session")
+                || trimmed.contains("AuthClient: restore request failed")
+                || trimmed.contains("AuthClient: restore failed")
+            {
+                auth_restoring = false;
+                if !in_game_login {
+                    no_stored_session = true;
                 }
+            } else if trimmed.contains("-> Ready") {
+                watch.phase = "başlatıcının hazır olması";
+                phase_ready = true;
+                ready_since = Some(Instant::now());
+                for msg in userdata::restore(prefix) {
+                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
+                }
+            } else if let Some(idx) = trimmed.find("AuthClient: login failed ->") {
+                let reason = trimmed[idx + "AuthClient: login failed ->".len()..]
+                    .trim()
+                    .to_string();
+                let _ = tx.send_blocking(RunnerEvent::NeedLogin {
+                    reason: Some(reason),
+                });
+                return Ok(());
+            } else if trimmed.contains("AuthClient: login succeeded") {
+                no_stored_session = false;
+                auth_restoring = false;
+                let uname = creds
+                    .as_ref()
+                    .map(|c| c.username.clone())
+                    .unwrap_or_else(|| "Oyuncu".to_string());
+                let _ = tx.send_blocking(RunnerEvent::LoginSucceeded { username: uname });
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Giriş başarılı!".to_string(),
+                    detail: "Oyun oturumu başlatılıyor...".to_string(),
+                    pulsing: true,
+                });
+                std::thread::sleep(Duration::from_millis(200));
+                for msg in userdata::restore(prefix) {
+                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
+                }
+                send_bridge_command(prefix, "PLAY\n")?;
+                watch.phase = "OYNA komutuna yanıt";
+                play_sent_at = Some(Instant::now());
+                bridge_cmd_sent = true;
+                last_bridge_progress_at = Instant::now();
+            } else if trimmed.contains("AuthClient: ticket requested") {
+                watch.phase = "sunucudan giriş bileti yanıtı";
+                ticket_requested = true;
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Sunucudan giriş bileti alınıyor...".to_string(),
+                    detail: "Bilet isteği gönderildi, sunucunun yanıtı bekleniyor".to_string(),
+                    pulsing: true,
+                });
+            } else if trimmed.contains("AuthClient: ticket issued") {
+                watch.phase = "oyun başlangıç verisinin hazırlanması (GameLauncher)";
+                ticket_requested = true;
+                for msg in userdata::restore(prefix) {
+                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
+                }
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Giriş bileti alındı, oyun hazırlanıyor...".to_string(),
+                    detail: "Oyun başlangıç verisi hazırlanıyor ve BinaryTrU.exe başlatılıyor"
+                        .to_string(),
+                    pulsing: true,
+                });
+            } else if let Some(idx) = trimmed.find("ticket failed") {
+                let reason = trimmed[idx..].to_string();
+                stop_launcher_only(prefix);
+                return Err(format!("Oyun bileti alınamadı: {}", reason));
+            } else if trimmed.contains("anticheat consent not given")
+                || trimmed.contains("anticheat consent is missing")
+            {
+                stop_launcher_only(prefix);
+                return Err(
+                    "RevivalGuard (hile koruması) onayı verilmemiş. Ayarlar -> Arka Plan Windows Başlatıcısını Göster seçeneğini açıp onayı kabul edin."
+                        .to_string(),
+                );
+            } else if trimmed.contains("GameLauncher: cannot start the game")
+                || trimmed.contains("RevivalLauncher: game launch failed")
+                || trimmed.contains("RevivalLauncher: Play unavailable -")
+                || trimmed.contains("GameLauncher: the game failed to start")
+                || trimmed.contains("GameLauncher: game executable not found")
+            {
+                stop_launcher_only(prefix);
+                return Err(format!(
+                    "Resmi başlatıcı oyunu başlatamadı ({}). Ayrıntılar için >_ Günlükler penceresini açın.",
+                    trimmed
+                ));
+            } else if trimmed.contains("GameLauncher: starting the game")
+                || trimmed.contains("GameLauncher: game started")
+            {
+                watch.phase = "oyun işleminin (BinaryTrU.exe) açılması";
+                ticket_requested = true;
+                let _ = tx.send_blocking(RunnerEvent::Status {
+                    headline: "Goley Revival açılıyor...".to_string(),
+                    detail: "İyi oyunlar!".to_string(),
+                    pulsing: true,
+                });
             }
         }
 
@@ -636,9 +684,9 @@ fn run_session_inner(
         if phase_ready {
             let elapsed_ready = ready_since.map(|t| t.elapsed()).unwrap_or_default();
 
-            if no_stored_session {
+            if no_stored_session && !in_game_login {
                 if let Some(ref c) = creds {
-                    if !login_sent && elapsed_ready >= Duration::from_millis(400) {
+                    if !login_sent && elapsed_ready >= Duration::from_millis(250) {
                         login_sent = true;
                         watch.phase = "hesaba giriş";
                         let _ = tx.send_blocking(RunnerEvent::Status {
@@ -646,11 +694,8 @@ fn run_session_inner(
                             detail: format!("{} doğrulanıyor", c.username),
                             pulsing: true,
                         });
-                        if !restored_settings {
-                            restored_settings = true;
-                            for msg in userdata::restore(prefix) {
-                                let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
-                            }
+                        for msg in userdata::restore(prefix) {
+                            let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
                         }
                         send_bridge_command(
                             prefix,
@@ -659,21 +704,26 @@ fn run_session_inner(
                         bridge_cmd_sent = true;
                         last_bridge_progress_at = Instant::now();
                     }
-                } else if elapsed_ready >= Duration::from_millis(300) {
+                } else if elapsed_ready >= Duration::from_millis(250) {
                     let _ = tx.send_blocking(RunnerEvent::NeedLogin { reason: None });
                     return Ok(());
                 }
-            } else if play_sent_at.is_none() && elapsed_ready >= Duration::from_millis(650) {
+            } else if play_sent_at.is_none()
+                && ((!auth_restoring && elapsed_ready >= Duration::from_millis(120))
+                    || elapsed_ready >= Duration::from_millis(2500))
+            {
+                let detail = if in_game_login {
+                    "Oyun içi giriş ekranı başlatılıyor..."
+                } else {
+                    "Gizli köprü üzerinden OYNA komutu gönderildi"
+                };
                 let _ = tx.send_blocking(RunnerEvent::Status {
                     headline: "Oyun oturumu başlatılıyor...".to_string(),
-                    detail: "Gizli köprü üzerinden OYNA komutu gönderildi".to_string(),
+                    detail: detail.to_string(),
                     pulsing: true,
                 });
-                if !restored_settings {
-                    restored_settings = true;
-                    for msg in userdata::restore(prefix) {
-                        let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
-                    }
+                for msg in userdata::restore(prefix) {
+                    let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
                 }
                 send_bridge_command(prefix, "PLAY\n")?;
                 watch.phase = "OYNA komutuna yanıt";
@@ -681,43 +731,209 @@ fn run_session_inner(
                 bridge_cmd_sent = true;
                 last_bridge_progress_at = Instant::now();
             } else if let Some(sent_time) = play_sent_at {
-                // Retry PLAY if ticket wasn't requested after 2.4s (e.g., session restore just finished)
-                if !ticket_requested && sent_time.elapsed() >= Duration::from_millis(2400) {
+                // Retry PLAY only if launch hasn't started and BinaryTrU.exe isn't already up
+                // (prevents clicking launcher-1.0.48's Play/Stop toggle while game is running).
+                if !ticket_requested
+                    && sent_time.elapsed() >= Duration::from_millis(2000)
+                    && find_running_pids().0.is_none()
+                {
+                    for msg in userdata::restore(prefix) {
+                        let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
+                    }
                     send_bridge_command(prefix, "PLAY\n")?;
                     play_sent_at = Some(Instant::now());
                 }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(80));
     }
+}
+
+fn read_new_log_lines(log_path: &Path, log_offset: &mut u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(mut file) = fs::File::open(log_path) else {
+        return lines;
+    };
+    let Ok(meta) = file.metadata() else {
+        return lines;
+    };
+    if meta.len() < *log_offset {
+        *log_offset = 0;
+    }
+    if meta.len() > *log_offset && file.seek(SeekFrom::Start(*log_offset)).is_ok() {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        while let Ok(bytes_read) = reader.read_line(&mut line) {
+            if bytes_read == 0 {
+                break;
+            }
+            *log_offset += bytes_read as u64;
+            let trimmed = line.trim().to_string();
+            line.clear();
+            if !trimmed.is_empty() {
+                lines.push(trimmed);
+            }
+        }
+    }
+    lines
+}
+
+fn is_relaunch_log_line(line: &str) -> bool {
+    line.contains("relaunching")
+        || line.contains("the game left a new session")
+        || line.contains("old client is gone; asking for a ticket")
+        || line.contains("AuthClient: ticket requested")
+        || line.contains("AuthClient: ticket issued")
+        || line.contains("GameLauncher: starting the game")
+        || line.contains("GameLauncher: game started")
+}
+
+fn is_relaunch_abandoned_line(line: &str) -> bool {
+    line.contains("relaunch abandoned")
+        || line.contains("not relaunched")
+        || line.contains("relaunch dropped")
+}
+
+pub fn monitor_existing_game_until_exit(prefix: &Path) {
+    let log_path = revival_launcher_log_path(prefix);
+    let initial_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let pristine = userdata::load_pristine_cache();
+    monitor_until_exit(prefix, &pristine, &log_path, initial_offset, None);
 }
 
 fn monitor_until_exit(
     prefix: &Path,
-    pristine: &std::collections::HashMap<String, String>,
-    tx: &Sender<RunnerEvent>,
+    initial_pristine: &std::collections::HashMap<String, String>,
+    log_path: &Path,
+    mut log_offset: u64,
+    tx: Option<&Sender<RunnerEvent>>,
 ) {
+    let mut pristine = initial_pristine.clone();
     loop {
         std::thread::sleep(Duration::from_millis(1500));
-        let (game_pid, _) = find_running_pids();
-        if game_pid.is_none() {
-            // Game closed -> cleanly close hidden revival_launcher.exe too
-            let _ = send_bridge_command(prefix, "QUIT\n");
-            for msg in userdata::capture(prefix, pristine) {
-                let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
+        if pristine.is_empty() {
+            let refreshed = userdata::load_pristine_cache();
+            if !refreshed.is_empty() {
+                pristine = refreshed;
             }
-            let _ = tx.send_blocking(RunnerEvent::LogLine(
+        }
+
+        let mut relaunch_hint = false;
+        for line in read_new_log_lines(log_path, &mut log_offset) {
+            if is_relaunch_log_line(&line) {
+                relaunch_hint = true;
+            }
+            if let Some(sender) = tx {
+                let _ = sender.send_blocking(RunnerEvent::LogLine(line));
+            }
+        }
+
+        let (game_pid, launcher_pid) = find_running_pids();
+        if game_pid.is_some() {
+            for msg in userdata::capture(prefix, &pristine) {
+                if let Some(sender) = tx {
+                    let _ = sender.send_blocking(RunnerEvent::LogLine(msg));
+                }
+            }
+            continue;
+        }
+
+        // Capture immediately once BinaryTrU.exe disappears so settings written on exit are saved.
+        for msg in userdata::capture(prefix, &pristine) {
+            if let Some(sender) = tx {
+                let _ = sender.send_blocking(RunnerEvent::LogLine(msg));
+            }
+        }
+
+        // launcher-1.0.48 supports controlled game restarts (e.g. after first in-game login
+        // leaving a new session, or display/restart triggers). Give revival_launcher.exe a brief
+        // window to relaunch BinaryTrU.exe before closing the hidden launcher.
+        if launcher_pid.is_some() {
+            let grace_start = Instant::now();
+            let mut relaunching = relaunch_hint;
+            let mut relaunch_notified = false;
+            let mut relaunched_pid: Option<u32> = None;
+
+            loop {
+                for line in read_new_log_lines(log_path, &mut log_offset) {
+                    if is_relaunch_log_line(&line) {
+                        relaunching = true;
+                    }
+                    let abandoned = is_relaunch_abandoned_line(&line);
+                    if let Some(sender) = tx {
+                        let _ = sender.send_blocking(RunnerEvent::LogLine(line));
+                    }
+                    if abandoned {
+                        relaunching = false;
+                        break;
+                    }
+                }
+
+                if relaunching && !relaunch_notified {
+                    relaunch_notified = true;
+                    for msg in userdata::restore(prefix) {
+                        if let Some(sender) = tx {
+                            let _ = sender.send_blocking(RunnerEvent::LogLine(msg));
+                        }
+                    }
+                    if let Some(sender) = tx {
+                        let _ = sender.send_blocking(RunnerEvent::Status {
+                            headline: "Oyun yeniden başlatılıyor...".to_string(),
+                            detail: "Yeni oturum bileti hazırlanıyor".to_string(),
+                            pulsing: true,
+                        });
+                    }
+                }
+
+                let (new_game_pid, cur_launcher_pid) = find_running_pids();
+                if let Some(gpid) = new_game_pid {
+                    relaunched_pid = Some(gpid);
+                    break;
+                }
+                if cur_launcher_pid.is_none() {
+                    break;
+                }
+
+                let limit = if relaunching {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                if grace_start.elapsed() >= limit {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+
+            if let Some(gpid) = relaunched_pid {
+                let _ = send_bridge_command(prefix, "SLEEP_UI\n");
+                if let Some(sender) = tx {
+                    let _ = sender.send_blocking(RunnerEvent::LogLine(format!(
+                        "[goley-revival-linux] BinaryTrU.exe yeniden başlatıldı (PID {}).",
+                        gpid
+                    )));
+                    let _ = sender.send_blocking(RunnerEvent::GameRunning { pid: gpid });
+                }
+                continue;
+            }
+        }
+
+        // Game closed permanently -> cleanly close hidden revival_launcher.exe too
+        let _ = send_bridge_command(prefix, "QUIT\n");
+        for msg in userdata::capture(prefix, &pristine) {
+            if let Some(sender) = tx {
+                let _ = sender.send_blocking(RunnerEvent::LogLine(msg));
+            }
+        }
+        if let Some(sender) = tx {
+            let _ = sender.send_blocking(RunnerEvent::LogLine(
                 "[goley-revival-linux] Oyun kapandı, arka plan başlatıcısı sonlandırıldı."
                     .to_string(),
             ));
-            let _ = tx.send_blocking(RunnerEvent::GameExited);
-            break;
-        } else {
-            for msg in userdata::capture(prefix, pristine) {
-                let _ = tx.send_blocking(RunnerEvent::LogLine(msg));
-            }
+            let _ = sender.send_blocking(RunnerEvent::GameExited);
         }
+        break;
     }
 }
 
@@ -915,5 +1131,60 @@ mod tests {
         assert_eq!(envs.get("USER").map(|s| s.as_str()), Some("kullanici"));
         assert_eq!(envs.get("LOGNAME").map(|s| s.as_str()), Some("kullanici"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_relaunch_log_line_classification() {
+        assert!(is_relaunch_log_line(
+            "RevivalLauncher: the game restarted itself after 12 s; relaunching"
+        ));
+        assert!(is_relaunch_log_line(
+            "AuthClient: the game left a new session; restoring it"
+        ));
+        assert!(is_relaunch_log_line(
+            "RevivalLauncher: the old client is gone; asking for a ticket"
+        ));
+        assert!(is_relaunch_log_line("GameLauncher: starting the game"));
+        assert!(!is_relaunch_log_line(
+            "GameLauncher: game exited with code 0x00000000 (0) after 300 s"
+        ));
+
+        assert!(is_relaunch_abandoned_line(
+            "RevivalLauncher: relaunch abandoned; the player starts the game himself"
+        ));
+        assert!(is_relaunch_abandoned_line(
+            "RevivalLauncher: the game restarted itself after 5 s; not relaunched (cooldown)"
+        ));
+        assert!(is_relaunch_abandoned_line(
+            "RevivalLauncher: relaunch dropped - phase=Downloading"
+        ));
+        assert!(!is_relaunch_abandoned_line(
+            "RevivalLauncher: the game restarted itself after 12 s; relaunching"
+        ));
+    }
+
+    #[test]
+    fn test_read_new_log_lines_tracks_offset_and_truncation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "goley_runner_log_tail_test_{}.log",
+            std::process::id()
+        ));
+        let _ = fs::write(&tmp, "line 1\n\nline 2\n");
+        let mut offset = 0u64;
+        assert_eq!(read_new_log_lines(&tmp, &mut offset), vec!["line 1", "line 2"]);
+        assert!(read_new_log_lines(&tmp, &mut offset).is_empty());
+
+        // Append more lines
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"line 3\n"));
+        assert_eq!(read_new_log_lines(&tmp, &mut offset), vec!["line 3"]);
+
+        // Truncate/rotate file -> resets offset cleanly
+        let _ = fs::write(&tmp, "fresh\n");
+        assert_eq!(read_new_log_lines(&tmp, &mut offset), vec!["fresh"]);
+
+        let _ = fs::remove_file(&tmp);
     }
 }

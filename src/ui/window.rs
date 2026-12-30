@@ -641,6 +641,7 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
     // Helper: Start Runner Session (with optional LoginCredentials)
     let start_runner_flow: Rc<dyn Fn(Option<LoginCredentials>)> = {
         let cfg = Rc::clone(&config_rc);
+        let man_rc = Rc::clone(&manifests_rc);
         let set_state = Rc::clone(&set_ui_action_state);
         let eval_state = Rc::clone(&evaluate_install_state);
         let refresh_badges = Rc::clone(&refresh_local_badges);
@@ -658,7 +659,11 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
 
             let (tx, rx) = async_channel::unbounded::<RunnerEvent>();
             let current_cfg = cfg.borrow().clone();
-            launch_headless_session(current_cfg, creds_opt, tx);
+            let pristine_opt = man_rc
+                .borrow()
+                .as_ref()
+                .map(crate::api::extract_pristine_hashes);
+            launch_headless_session(current_cfg, creds_opt, pristine_opt, tx);
 
             let set_state_inner = Rc::clone(&set_state);
             let eval_inner = Rc::clone(&eval_state);
@@ -668,6 +673,7 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
             let win_w = win_weak.clone();
             let cfg_for_login = Rc::clone(&cfg);
             let self_flow_weak_cfg = Rc::clone(&cfg);
+            let man_for_login = Rc::clone(&man_rc);
 
             glib::spawn_future_local(async move {
                 while let Ok(ev) = rx.recv().await {
@@ -712,6 +718,7 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
                                 let logs_s2 = Rc::clone(&logs_inner);
                                 let toast_s2 = toast_inner.clone();
                                 let cfg_s2 = Rc::clone(&self_flow_weak_cfg);
+                                let man_s2 = Rc::clone(&man_for_login);
                                 present_login_dialog(&win, saved_user, reason, move |new_creds| {
                                     set_s2(
                                         PrimaryActionMode::Busy,
@@ -720,9 +727,14 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
                                         None,
                                     );
                                     let (tx2, rx2) = async_channel::unbounded::<RunnerEvent>();
+                                    let pristine_opt2 = man_s2
+                                        .borrow()
+                                        .as_ref()
+                                        .map(crate::api::extract_pristine_hashes);
                                     launch_headless_session(
                                         cfg_s2.borrow().clone(),
                                         Some(new_creds),
+                                        pristine_opt2,
                                         tx2,
                                     );
                                     let set_s3 = Rc::clone(&set_s2);
@@ -734,7 +746,11 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
                                         while let Ok(ev2) = rx2.recv().await {
                                             match ev2 {
                                                 RunnerEvent::LogLine(l) => {
-                                                    logs_s3.borrow_mut().push(l);
+                                                    let mut buf = logs_s3.borrow_mut();
+                                                    buf.push(l);
+                                                    if buf.len() > 500 {
+                                                        buf.remove(0);
+                                                    }
                                                 }
                                                 RunnerEvent::Status {
                                                     headline, detail, ..
@@ -1074,6 +1090,8 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
                 if let Ok(res) = rx_man.recv().await {
                     match res {
                         Ok(manifests) => {
+                            let pristine = crate::api::extract_pristine_hashes(&manifests);
+                            crate::userdata::save_pristine_cache(&pristine);
                             *man_c.borrow_mut() = Some(manifests);
                             eval_c();
                         }
@@ -1104,14 +1122,8 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
         let eval_after = Rc::clone(&evaluate_install_state);
         let (tx_exit, rx_exit) = async_channel::bounded::<()>(1);
         std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(1500));
-                if find_running_pids().0.is_none() {
-                    let _ = crate::runner::send_bridge_command(&pfx, "QUIT\n");
-                    let _ = tx_exit.send_blocking(());
-                    break;
-                }
-            }
+            crate::runner::monitor_existing_game_until_exit(&pfx);
+            let _ = tx_exit.send_blocking(());
         });
         glib::spawn_future_local(async move {
             let _ = rx_exit.recv().await;
@@ -1131,7 +1143,7 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
         let patch_fn = Rc::clone(&run_patch_job);
         let start_fn = Rc::clone(&start_runner_flow);
         let eval_fn = Rc::clone(&evaluate_install_state);
-        let win_weak = window.downgrade();
+        let set_state = Rc::clone(&set_ui_action_state);
 
         btn_primary.connect_clicked(move |_| {
             let mode = mode_rc.borrow().clone();
@@ -1140,19 +1152,29 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
                     patch_fn(false);
                 }
                 PrimaryActionMode::Play => {
-                    let sess = read_session_info(&cfg.borrow().prefix_path);
-                    if sess.has_session_token {
-                        start_fn(None);
-                    } else if let Some(win) = win_weak.upgrade() {
-                        let start_cb = Rc::clone(&start_fn);
-                        present_login_dialog(&win, sess.username, None, move |creds| {
-                            start_cb(Some(creds));
-                        });
-                    }
+                    // Launch headless session directly: launcher-1.0.48+ opens the game's
+                    // own login screen if no session is stored, while older launchers emit
+                    // NeedLogin and open the GTK4 login dialog automatically.
+                    start_fn(None);
                 }
                 PrimaryActionMode::Running => {
-                    stop_running_game(&cfg.borrow().prefix_path);
-                    eval_fn();
+                    set_state(
+                        PrimaryActionMode::Busy,
+                        "Oyun kapatılıyor...",
+                        "Oyun ayarları kaydediliyor ve süreçler sonlandırılıyor",
+                        None,
+                    );
+                    let pfx = cfg.borrow().prefix_path.clone();
+                    let eval_after = Rc::clone(&eval_fn);
+                    let (tx_stop, rx_stop) = async_channel::bounded::<()>(1);
+                    std::thread::spawn(move || {
+                        stop_running_game(&pfx);
+                        let _ = tx_stop.send_blocking(());
+                    });
+                    glib::spawn_future_local(async move {
+                        let _ = rx_stop.recv().await;
+                        eval_after();
+                    });
                 }
                 PrimaryActionMode::Checking | PrimaryActionMode::Busy => {}
             }
@@ -1191,12 +1213,24 @@ pub fn build_ui(app: &adw::Application, snapshot_target: Option<String>) {
         let win_weak = window.downgrade();
         let cfg = Rc::clone(&config_rc);
         let start_fn = Rc::clone(&start_runner_flow);
+        let badges = Rc::clone(&refresh_local_badges);
+        let toast_ov = toast_overlay.clone();
         btn_switch_acc.connect_clicked(move |_| {
             pop.popdown();
+            if find_running_pids().0.is_some() {
+                toast_ov.add_toast(adw::Toast::new(
+                    "Hesap değiştirmeden önce açık olan oyunu kapatın.",
+                ));
+                return;
+            }
             if let Some(w) = win_weak.upgrade() {
-                let sess = read_session_info(&cfg.borrow().prefix_path);
+                let pfx = cfg.borrow().prefix_path.clone();
+                let sess = read_session_info(&pfx);
                 let start_cb = Rc::clone(&start_fn);
+                let badges_cb = Rc::clone(&badges);
                 present_login_dialog(&w, sess.username, None, move |creds| {
+                    let _ = clear_session_in_user_reg(&pfx);
+                    badges_cb();
                     start_cb(Some(creds));
                 });
             }
