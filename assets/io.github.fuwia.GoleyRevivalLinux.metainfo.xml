@@ -17,6 +17,17 @@
     <name>Fuwia</name>
   </developer>
   <releases>
+    <release version="0.1.9" date="2026-12-30">
+      <description>
+        <ul>
+          <li>Fix download failures (os error 2) with unique temporary file names, prefix subfolder normalization, retry/disk checks, and case-insensitive file handling.</li>
+          <li>Update the headless bridge and launch state machine for official launcher 1.0.48 (new Play button layout, DPI scaling, in-game login flow, controlled game restarts, and faster launch startup).</li>
+          <li>Enforce true borderless fullscreen with SWP_FRAMECHANGED and stripped extended frame edges in BinaryTrU.exe, eliminating windowed startup and vertical mouse cursor offset under Wine/Proton X11 and Wayland.</li>
+          <li>Preserve user game settings (Option.ini and FavoriteInfo.ini) across patches and game restarts with case-insensitive capture, duplicate cleanup, and offline pristine hash caching.</li>
+          <li>Include System Health Check, privacy-masked log pack copy, Wine steamuser profile detection, UMU full PROTONPATH fix, and native game window taskbar icon.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-11-10">
       <description>
         <ul>
